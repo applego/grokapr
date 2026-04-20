@@ -1,0 +1,5 @@
+node_modules/
+*.js
+!grokapr-browser-wrapper
+.grokapr-playwright-profile*/
+*.bak-*

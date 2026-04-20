@@ -1,0 +1,20 @@
+{
+  "name": "grokapr-browser",
+  "version": "1.0.0",
+  "description": "Grok Automated Plan Reviser - Browser Edition (Playwright)",
+  "private": true,
+  "scripts": {
+    "grokapr": "tsx grokapr-browser.ts",
+    "typecheck": "tsc --noEmit",
+    "lint": "bash -n grokapr-browser-wrapper",
+    "dry-run": "tsx grokapr-browser.ts run --dry-run 2>/dev/null || true"
+  },
+  "dependencies": {
+    "playwright": "^1.50.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsx": "^4.21.0",
+    "typescript": "^5.9.3"
+  }
+}

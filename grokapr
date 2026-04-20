@@ -1,0 +1,597 @@
+#!/usr/bin/env bash
+# grokapr — Grok Automated Plan Reviser (browser-use edition)
+#
+# browser-use CLI でログイン済みの Chrome を操作し、Grok にプロンプトを送る。
+# Playwright 直操作ではなく browser-use 経由なので bot 検知リスクが低い。
+#
+# Usage:
+#   grokapr run                  # default ワークフローでレビュー
+#   grokapr run --new            # 新規チャット
+#   grokapr run -w NAME          # ワークフロー指定
+#   grokapr run --dry-run        # プロンプトのみ表示
+#   grokapr setup                # ワークフロー作成
+#   grokapr list                 # ワークフロー一覧
+#   grokapr history              # ラウンド履歴
+#   grokapr login                # ブラウザを開いて X ログイン
+#   grokapr ask "質問"           # 単発質問
+
+set -uo pipefail
+# Note: NOT using set -e because many browser-use commands may fail gracefully
+
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+# Chrome profile NAME (not path) — use `browser-use -b real profile list` to see available profiles
+GROKAPR_PROFILE="${GROKAPR_PROFILE:-Profile 1}"
+GROKAPR_WORKFLOW_DIR=".grokapr/workflows"
+GROKAPR_FALLBACK_DIR=".apr/workflows"
+GROKAPR_ROUNDS_DIR=".grokapr/rounds"
+GROKAPR_URL="https://grok.com"
+GROKAPR_SESSION_FILE=".grokapr/session.json"
+GROKAPR_SESSION="grokapr"
+BROWSER_USE_FLAGS="--browser real --profile $GROKAPR_PROFILE --headed --session $GROKAPR_SESSION"
+VERSION="1.0.0"
+
+# Colors
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+NC='\033[0m'
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+log() { echo -e "${BLUE}[grokapr]${NC} $*"; }
+warn() { echo -e "${YELLOW}[grokapr]${NC} $*" >&2; }
+err() { echo -e "${RED}[grokapr]${NC} $*" >&2; exit 1; }
+ok() { echo -e "${GREEN}[grokapr]${NC} $*"; }
+
+ensure_browser_use() {
+  command -v browser-use >/dev/null 2>&1 || err "browser-use not found. Install: pip install browser-use"
+}
+
+ensure_profile() {
+  # Profile is a Chrome profile name, not a path
+  # Verify it exists
+  local profiles
+  profiles=$(browser-use -b real profile list 2>&1) || true
+  if ! echo "$profiles" | grep -q "$GROKAPR_PROFILE"; then
+    warn "Chrome profile '$GROKAPR_PROFILE' not found. Available profiles:"
+    echo "$profiles"
+    err "Set GROKAPR_PROFILE to a valid Chrome profile name"
+  fi
+}
+
+# browser-use wrapper with common flags
+bu() {
+  browser-use --browser real --profile "$GROKAPR_PROFILE" --headed --session "$GROKAPR_SESSION" "$@"
+}
+
+bu_quiet() {
+  browser-use --browser real --profile "$GROKAPR_PROFILE" --headed --session "$GROKAPR_SESSION" "$@" 2>/dev/null
+}
+
+# ---------------------------------------------------------------------------
+# Workflow loading (compatible with gapr/apr format)
+# ---------------------------------------------------------------------------
+find_workflow_file() {
+  local name="${1:-default}"
+  local candidates=(
+    "$GROKAPR_WORKFLOW_DIR/${name}.yaml"
+    "$GROKAPR_FALLBACK_DIR/${name}.yaml"
+  )
+  for f in "${candidates[@]}"; do
+    if [ -f "$f" ]; then
+      echo "$f"
+      return 0
+    fi
+  done
+  return 1
+}
+
+load_workflow_docs() {
+  local wf_file="$1"
+  local include_impl="${2:-false}"
+
+  # Extract document paths from workflow YAML
+  # Format: documents: [README.md, spec.md, ...]
+  local docs=""
+  if command -v python3 >/dev/null 2>&1; then
+    docs=$(python3 -c "
+import yaml, sys
+with open('$wf_file') as f:
+    wf = yaml.safe_load(f)
+docs = wf.get('documents', wf.get('review_documents', []))
+if isinstance(docs, dict):
+    base = docs.get('base', [])
+    impl = docs.get('implementation', [])
+    if '$include_impl' == 'true':
+        docs = base + impl
+    else:
+        docs = base
+for d in docs:
+    if isinstance(d, str):
+        print(d)
+" 2>/dev/null) || true
+  fi
+
+  if [ -z "$docs" ]; then
+    # Fallback: look for common doc files
+    for f in README.md PLAN.md requirements.md spec.md; do
+      [ -f "$f" ] && echo "$f"
+    done
+  else
+    echo "$docs"
+  fi
+}
+
+build_prompt() {
+  local wf_file="$1"
+  local include_impl="${2:-false}"
+  local prompt=""
+
+  # Load review instruction from workflow
+  local instruction=""
+  if command -v python3 >/dev/null 2>&1; then
+    instruction=$(python3 -c "
+import yaml
+with open('$wf_file') as f:
+    wf = yaml.safe_load(f)
+print(wf.get('review_instruction', wf.get('instruction', 'Please review this plan and provide detailed feedback with specific improvements.')))
+" 2>/dev/null) || instruction="Please review this plan and provide detailed feedback with specific improvements."
+  fi
+
+  prompt="$instruction"$'\n\n'
+
+  # Append document contents
+  while IFS= read -r doc; do
+    [ -z "$doc" ] && continue
+    if [ -f "$doc" ]; then
+      prompt+="--- $doc ---"$'\n'
+      prompt+="$(cat "$doc")"$'\n\n'
+    else
+      warn "Document not found: $doc"
+    fi
+  done <<< "$(load_workflow_docs "$wf_file" "$include_impl")"
+
+  echo "$prompt"
+}
+
+# ---------------------------------------------------------------------------
+# Round management
+# ---------------------------------------------------------------------------
+next_round_dir() {
+  local wf_name="${1:-default}"
+  local base="$GROKAPR_ROUNDS_DIR/$wf_name"
+  mkdir -p "$base"
+
+  local n=1
+  while [ -d "$base/round-$n" ]; do
+    n=$((n + 1))
+  done
+  local dir="$base/round-$n"
+  mkdir -p "$dir"
+  echo "$dir"
+}
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+cmd_login() {
+  log "Opening Grok for X/Twitter login..."
+  log "Using Chrome profile: $GROKAPR_PROFILE"
+  ensure_browser_use
+  kill_stale_sessions
+
+  # Open Grok via browser-use with the named Chrome profile
+  bu open "$GROKAPR_URL" || err "Failed to open Grok"
+  sleep 2
+
+  # Check if sign-in button exists
+  local state_output
+  state_output=$(bu state 2>&1) || state_output=""
+
+  local signin_idx
+  signin_idx=$(echo "$state_output" | grep -E "サインイン|Sign in" | grep -oE '\[([0-9]+)\]' | head -1 | grep -oE '[0-9]+') || true
+
+  if [ -n "$signin_idx" ]; then
+    log "Found sign-in button at index $signin_idx, clicking..."
+    bu click "$signin_idx" 2>&1 || true
+    sleep 2
+    ok "Sign-in page opened. Please log in manually in the browser."
+  else
+    ok "Already logged in! (no sign-in button found)"
+    return 0
+  fi
+
+  echo ""
+  warn "=== ログイン手順 ==="
+  warn "1. ブラウザで X/Twitter アカウントでログイン"
+  warn "2. ログイン完了後: grokapr ask \"hello\" でテスト"
+  warn "===================="
+  warn ""
+  warn "Available Chrome profiles: browser-use -b real profile list"
+  warn "Change profile: GROKAPR_PROFILE='Profile 2' grokapr login"
+}
+
+# Kill stale browser-use servers for our session
+kill_stale_sessions() {
+  local pids
+  pids=$(ps aux | grep "browser_use.*--session $GROKAPR_SESSION" | grep -v grep | awk '{print $2}')
+  if [ -n "$pids" ]; then
+    log "Killing stale browser-use session..."
+    echo "$pids" | xargs kill 2>/dev/null || true
+    sleep 2
+  fi
+}
+
+cmd_run() {
+  local workflow="default"
+  local new_chat=false
+  local dry_run=false
+  local include_impl=false
+  local quiet=false
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -w|--workflow) workflow="$2"; shift 2 ;;
+      --new) new_chat=true; shift ;;
+      --dry-run) dry_run=true; shift ;;
+      -i|--include-impl) include_impl=true; shift ;;
+      --quiet) quiet=true; shift ;;
+      *) err "Unknown option: $1" ;;
+    esac
+  done
+
+  # Find workflow
+  local wf_file
+  wf_file=$(find_workflow_file "$workflow") || err "Workflow '$workflow' not found in $GROKAPR_WORKFLOW_DIR/ or $GROKAPR_FALLBACK_DIR/"
+
+  log "Workflow: $wf_file"
+
+  # Build prompt
+  local prompt
+  prompt=$(build_prompt "$wf_file" "$include_impl")
+
+  if [ -z "$prompt" ] || [ ${#prompt} -lt 20 ]; then
+    err "Prompt is empty or too short. Check workflow documents."
+  fi
+
+  # Dry run
+  if $dry_run; then
+    echo "=== PROMPT (${#prompt} chars) ==="
+    echo "$prompt"
+    echo "=== END ==="
+    return 0
+  fi
+
+  ensure_browser_use
+  ensure_profile
+
+  # Create round directory
+  local round_dir
+  round_dir=$(next_round_dir "$workflow")
+  log "Round: $round_dir"
+
+  # Save prompt
+  echo "$prompt" > "$round_dir/prompt.md"
+
+  local prompt_file="$round_dir/prompt.md"
+  local response_file="$round_dir/response.md"
+
+  # Ensure no other Chrome is using our profile
+  kill_stale_sessions
+
+  # Script mode: direct browser-use commands (no LLM API key needed)
+  log "Opening Grok..."
+  bu open "$GROKAPR_URL" || err "Failed to open Grok"
+  sleep 3
+
+  # Screenshot before
+  bu screenshot "$round_dir/before.png" 2>/dev/null || true
+
+  # Find and click input field dynamically
+  local state_output
+  state_output=$(bu state 2>&1) || state_output=""
+  local input_idx
+  input_idx=$(echo "$state_output" | grep -oE '\[([0-9]+)\]<textarea' | head -1 | grep -oE '[0-9]+') || true
+  if [ -z "$input_idx" ]; then
+    input_idx=$(echo "$state_output" | grep -oE '\[([0-9]+)\]<div contenteditable' | head -1 | grep -oE '[0-9]+') || true
+  fi
+  if [ -n "$input_idx" ]; then
+    log "Found input at index $input_idx"
+    bu click "$input_idx" 2>&1 || true
+  else
+    warn "Could not find input, trying eval focus..."
+    bu eval "document.querySelector('textarea')?.focus() || document.querySelector('[contenteditable=true]')?.focus()" 2>&1 || true
+  fi
+  sleep 0.5
+
+  # Type prompt (clipboard paste for long prompts)
+  local prompt_text
+  prompt_text=$(head -c 8000 "$prompt_file")
+  if [ ${#prompt_text} -gt 2000 ]; then
+    echo "$prompt_text" | pbcopy
+    bu keys "Meta+v" 2>&1 || bu type "$prompt_text" 2>&1 || err "Failed to type prompt"
+  else
+    bu type "$prompt_text" 2>&1 || err "Failed to type prompt"
+  fi
+  sleep 0.5
+
+  # Send
+  bu keys Enter 2>&1 || err "Failed to send"
+  log "Sent! Waiting for response..."
+
+  # Wait for response to complete (poll text length)
+  local prev_len=0 curr_len=0 stable_count=0
+  for i in $(seq 1 90); do
+    sleep 2
+    curr_len=$(bu eval "document.body.innerText.length" 2>&1) || curr_len=0
+    curr_len=$(echo "$curr_len" | grep -oE '[0-9]+' | tail -1) || curr_len=0
+    if [ "$curr_len" = "$prev_len" ] && [ "$curr_len" -gt 100 ] 2>/dev/null; then
+      stable_count=$((stable_count + 1))
+      [ $stable_count -ge 3 ] && { log "Response complete (stable for 6s)"; break; }
+    else
+      stable_count=0
+    fi
+    prev_len="$curr_len"
+  done
+
+  # Extract response via body.innerText
+  local raw_text
+  raw_text=$(bu eval "document.body.innerText" 2>&1) || raw_text=""
+  raw_text=$(echo "$raw_text" | sed 's/^result: //')
+
+  # Save full raw text, then try to parse out the response
+  echo "$raw_text" > "$response_file"
+
+  # Screenshot after
+  bu screenshot "$round_dir/after.png" 2>/dev/null || true
+
+  ok "Response saved to: $response_file"
+  ok "Round complete: $round_dir"
+
+  # Show summary
+  if ! $quiet; then
+    echo ""
+    echo "=== Response Preview (first 500 chars) ==="
+    head -c 500 "$response_file"
+    echo ""
+    echo "==="
+  fi
+}
+
+cmd_ask() {
+  local question="$*"
+  [ -z "$question" ] && err "Usage: grokapr ask \"your question\""
+
+  ensure_browser_use
+  ensure_profile
+
+  log "Asking Grok: $question"
+
+  # Ensure no other Chrome is using our profile
+  kill_stale_sessions
+
+  # 1. Open Grok
+  bu open "$GROKAPR_URL" || err "Failed to open Grok"
+  sleep 3
+
+  # 2. Find and click the textarea input
+  local state_output
+  state_output=$(bu state 2>&1) || state_output=""
+
+  # Find textarea index from state output
+  local input_idx
+  input_idx=$(echo "$state_output" | grep -oE '\[([0-9]+)\]<textarea' | head -1 | grep -oE '[0-9]+') || true
+
+  if [ -z "$input_idx" ]; then
+    # Fallback: find contenteditable div
+    input_idx=$(echo "$state_output" | grep -oE '\[([0-9]+)\]<div contenteditable' | head -1 | grep -oE '[0-9]+') || true
+  fi
+
+  if [ -z "$input_idx" ]; then
+    warn "Could not find input element, trying eval..."
+    bu eval "document.querySelector('textarea')?.focus() || document.querySelector('[contenteditable=true]')?.focus()" 2>&1 || true
+  else
+    log "Found input at index $input_idx"
+    bu click "$input_idx" 2>&1 || true
+  fi
+  sleep 0.5
+
+  # 3. Type the question
+  bu type "$question" 2>&1 || err "Failed to type question"
+  sleep 0.5
+
+  # 4. Send with Enter
+  bu keys Enter 2>&1 || err "Failed to send"
+  log "Sent! Waiting for response..."
+
+  # 5. Wait for response (poll page text length until stable)
+  local prev_len=0
+  local curr_len=0
+  local stable_count=0
+
+  for i in $(seq 1 60); do
+    sleep 2
+    curr_len=$(bu eval "document.body.innerText.length" 2>&1) || curr_len=0
+    curr_len=$(echo "$curr_len" | grep -oE '[0-9]+' | tail -1) || curr_len=0
+
+    if [ "$curr_len" = "$prev_len" ] && [ "$curr_len" -gt 100 ] 2>/dev/null; then
+      stable_count=$((stable_count + 1))
+      if [ $stable_count -ge 3 ]; then
+        log "Response complete"
+        break
+      fi
+    else
+      stable_count=0
+    fi
+    prev_len="$curr_len"
+  done
+
+  # 6. Extract response via body.innerText and parse out the Grok reply
+  local raw_text
+  raw_text=$(bu eval "document.body.innerText" 2>&1) || raw_text=""
+
+  # Clean: remove "result: " prefix from browser-use output
+  raw_text=$(echo "$raw_text" | sed 's/^result: //')
+
+  # Extract: everything between the user's question and the footer metadata
+  # Grok page text format:
+  #   [header: サインイン etc]
+  #   [user question]
+  #   [empty line]
+  #   [grok response]
+  #   [empty line]
+  #   [metadata: N ミリ秒/秒, Fast, suggestions, Auto etc]
+  local response
+  response=$(echo "$raw_text" | awk '
+    BEGIN { found=0; output="" }
+    # Skip header lines
+    /^(サインイン|新規登録|Imagine|$)/ && !found { next }
+    # Detect end of response (metadata lines)
+    found && /^[0-9]+(\.[0-9]+)? (ミリ秒|秒)/ { exit }
+    found && /^(Fast|Auto|自動|さらに深く|xAI)/ { exit }
+    # Start capturing after the user question line (contains our input)
+    !found && /./ { found=1; next }  # first non-empty content line = user question, skip it
+    found { output = output $0 "\n" }
+    END { print output }
+  ') || response=""
+
+  # Trim leading/trailing whitespace
+  response=$(echo "$response" | sed '/^$/d' | sed 's/^[[:space:]]*//')
+
+  if [ -z "$response" ]; then
+    response="$raw_text"
+  fi
+
+  echo "$response"
+}
+
+cmd_setup() {
+  log "Creating new workflow..."
+  mkdir -p "$GROKAPR_WORKFLOW_DIR"
+
+  local name
+  read -p "Workflow name (default: default): " name
+  name="${name:-default}"
+
+  local wf_file="$GROKAPR_WORKFLOW_DIR/${name}.yaml"
+
+  if [ -f "$wf_file" ]; then
+    warn "Workflow '$name' already exists: $wf_file"
+    read -p "Overwrite? (y/N): " confirm
+    [ "$confirm" != "y" ] && return 0
+  fi
+
+  cat > "$wf_file" << 'YAML'
+# grokapr workflow configuration
+name: default
+description: Default plan review workflow
+
+# Documents to include in the review prompt
+documents:
+  base:
+    - README.md
+    - PLAN.md
+  implementation:
+    - src/
+
+# Review instruction
+review_instruction: |
+  Please review this plan carefully and provide:
+  1. Critical issues or gaps
+  2. Specific improvements with rationale
+  3. Risk assessment
+  4. Overall verdict (APPROVE / NEEDS WORK / REJECT)
+
+  Be thorough but practical. Focus on actionable feedback.
+YAML
+
+  ok "Created: $wf_file"
+  log "Edit the file to customize documents and instructions."
+}
+
+cmd_list() {
+  log "Workflows:"
+  for dir in "$GROKAPR_WORKFLOW_DIR" "$GROKAPR_FALLBACK_DIR"; do
+    if [ -d "$dir" ]; then
+      for f in "$dir"/*.yaml; do
+        [ -f "$f" ] && echo "  $(basename "$f" .yaml)  ($f)"
+      done
+    fi
+  done
+}
+
+cmd_history() {
+  log "Round history:"
+  if [ -d "$GROKAPR_ROUNDS_DIR" ]; then
+    find "$GROKAPR_ROUNDS_DIR" -name "prompt.md" -o -name "response.md" | sort | while read -r f; do
+      local dir=$(dirname "$f")
+      local name=$(basename "$f")
+      local size=$(wc -c < "$f" | tr -d ' ')
+      echo "  $dir/$name  (${size} bytes)"
+    done
+  else
+    echo "  (no rounds yet)"
+  fi
+}
+
+cmd_version() {
+  echo "grokapr v${VERSION} (browser-use edition)"
+}
+
+cmd_help() {
+  cat << 'EOF'
+grokapr — Grok Automated Plan Reviser (browser-use edition)
+
+Commands:
+  run [options]    Run a plan review round
+    -w NAME        Workflow name (default: default)
+    --new          Force new chat session
+    --dry-run      Show prompt without sending
+    -i             Include implementation docs
+    --quiet        Minimal output
+
+  ask "question"   Ask Grok a single question
+  login            Open browser for X/Twitter login
+  setup            Create a new workflow
+  list             List available workflows
+  history          Show round history
+  version          Show version
+  help             Show this help
+
+Examples:
+  grokapr login                    # First time: log in to X
+  grokapr setup                    # Create workflow config
+  grokapr run --dry-run            # Preview prompt
+  grokapr run --new                # Send to Grok (new chat)
+  grokapr ask "What is Rust?"      # Quick question
+
+Environment:
+  GROKAPR_PROFILE    Chrome profile path (default: ~/.grokapr-profile)
+EOF
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+main() {
+  local cmd="${1:-help}"
+  shift 2>/dev/null || true
+
+  case "$cmd" in
+    run)      cmd_run "$@" ;;
+    ask)      cmd_ask "$@" ;;
+    login)    cmd_login ;;
+    setup)    cmd_setup ;;
+    list)     cmd_list ;;
+    history)  cmd_history ;;
+    version|--version|-v)  cmd_version ;;
+    help|--help|-h)        cmd_help ;;
+    *)        err "Unknown command: $cmd. Run 'grokapr help' for usage." ;;
+  esac
+}
+
+main "$@"
